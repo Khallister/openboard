@@ -633,9 +633,15 @@ fn picker(list: &gtk::Box, options: &[&str], selected: usize) -> gtk::DropDown {
 }
 
 /// A toolbar button that opens `list`; `apply` runs when it closes, so several ticks are one redraw.
-fn menu_of(icon: &'static str, tip: &str, on: bool, list: &gtk::Box, apply: impl Fn() + 'static) -> gtk::MenuButton {
+fn menu_of(
+    icon: &'static str,
+    tip: &str,
+    on: bool,
+    child: &impl IsA<gtk::Widget>,
+    apply: impl Fn() + 'static,
+) -> gtk::MenuButton {
     let pop = gtk::Popover::new();
-    pop.set_child(Some(list));
+    pop.set_child(Some(child));
     pop.connect_closed(move |_| apply());
     let button = gtk::MenuButton::new();
     button.set_child(Some(&ui::icon(icon)));
@@ -685,8 +691,18 @@ fn filter_menu(app: &A, s: &State) -> gtk::MenuButton {
     clear.set_margin_top(8);
     list.append(&clear);
 
+    // A project can have many labels; keep the menu scrollable so it still fits on screen.
+    let max_height = (app.win.height().max(800) * 7 / 10).clamp(360, 640);
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .propagate_natural_height(true)
+        .max_content_height(max_height)
+        .child(&list)
+        .build();
+
     let a = app.clone();
-    menu_of("filter", "Filters", s.filter.active(), &list, move || {
+    menu_of("filter", "Filters", s.filter.active(), &scroller, move || {
         let filter = Filter {
             kinds: kinds.iter().filter(|(_, c)| c.is_active()).map(|(k, _)| *k).collect(),
             priorities: priorities.iter().filter(|(_, c)| c.is_active()).map(|(p, _)| *p).collect(),
