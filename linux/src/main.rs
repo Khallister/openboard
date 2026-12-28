@@ -143,6 +143,9 @@ pub struct App {
     pub scroll: RefCell<HashMap<String, gtk::Adjustment>>,
     /// What the task panel last showed; it is rebuilt only when this changes, so typing survives.
     pub panel_key: RefCell<Option<panel::Key>>,
+    /// Task id -> row/card widget in the page and sidebar, for updating selection in place.
+    page_sel: RefCell<Vec<(String, gtk::Widget)>>,
+    sidebar_sel: RefCell<Vec<(String, gtk::Widget)>>,
     /// A project as the theme editor has it now, shown in place of the stored one until it closes.
     /// A project that isn't created yet has no id.
     pub preview: RefCell<Option<Project>>,
@@ -291,6 +294,44 @@ impl App {
         s.visible = visible_indices(&s);
     }
 
+    pub fn clear_page_selectables(&self) {
+        self.page_sel.borrow_mut().clear();
+    }
+
+    pub fn clear_sidebar_selectables(&self) {
+        self.sidebar_sel.borrow_mut().clear();
+    }
+
+    pub fn register_page_selectable(&self, id: &str, widget: &impl IsA<gtk::Widget>) {
+        self.page_sel.borrow_mut().push((id.to_string(), widget.clone().upcast()));
+    }
+
+    pub fn register_sidebar_selectable(&self, id: &str, widget: &impl IsA<gtk::Widget>) {
+        self.sidebar_sel.borrow_mut().push((id.to_string(), widget.clone().upcast()));
+    }
+
+    /// Selection changed without changing anything else: toggle the row/card classes and rebuild
+    /// only the panel, instead of reloading the project and rebuilding the whole page.
+    fn refresh_selection(self: &Rc<Self>, old: Option<String>, new: Option<String>) {
+        if self.st.borrow().compact {
+            self.refresh();
+            return;
+        }
+        let page = self.page_sel.borrow();
+        let sidebar = self.sidebar_sel.borrow();
+        for (id, widget) in page.iter().chain(sidebar.iter()) {
+            if old.as_deref() == Some(id.as_str()) {
+                widget.remove_css_class("ob-sel");
+            }
+            if new.as_deref() == Some(id.as_str()) {
+                widget.add_css_class("ob-sel");
+            }
+        }
+        drop(page);
+        drop(sidebar);
+        panel::build(self);
+    }
+
     fn rebuild(self: &Rc<Self>) {
         self.pending.set(false);
         self.reload();
@@ -365,21 +406,46 @@ impl App {
     }
 
     pub fn select(self: &Rc<Self>, id: Option<String>) {
-        self.st.borrow_mut().selected = id;
-        self.refresh();
+        let old = std::mem::replace(&mut self.st.borrow_mut().selected, id.clone());
+        if old == id {
+            return;
+        }
+        self.refresh_selection(old, id);
+    }
+
+    /// Opens a sidebar pin in the work items tab, keeping the current filter.
+    pub fn select_in_items(self: &Rc<Self>, id: String) {
+        let was_items = {
+            let mut s = self.st.borrow_mut();
+            let was = s.view == View::Items;
+            s.view = View::Items;
+            was
+        };
+        if was_items {
+            self.select(Some(id));
+        } else {
+            self.st.borrow_mut().selected = Some(id);
+            self.refresh();
+        }
     }
 
     /// Shows a work item of any project on its board.
     pub fn open_task(self: &Rc<Self>, task: &TaskItem) {
-        {
+        let (old, changed) = {
             let mut s = self.st.borrow_mut();
+            let changed = s.pid != task.project_id || s.view != View::Items || s.filter != Filter::default();
+            let old = s.selected.replace(task.id.clone());
             s.pid = task.project_id.clone();
             s.view = View::Items;
             s.filter = Filter::default();
-            s.selected = Some(task.id.clone());
+            (old, changed)
+        };
+        if changed {
+            self.save_settings();
+            self.refresh();
+        } else if old != Some(task.id.clone()) {
+            self.refresh_selection(old, Some(task.id.clone()));
         }
-        self.save_settings();
-        self.refresh();
     }
 
     /// Changes the stored task, read now rather than when a widget was built, so two fields edited
@@ -673,6 +739,8 @@ fn build(application: &gtk::Application) {
         st: RefCell::new(state),
         scroll: RefCell::default(),
         panel_key: RefCell::default(),
+        page_sel: RefCell::default(),
+        sidebar_sel: RefCell::default(),
         preview: RefCell::default(),
         css,
         last_css: RefCell::default(),
