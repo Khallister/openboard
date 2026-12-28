@@ -133,15 +133,12 @@ fn percent(done: usize, total: usize) -> String {
 }
 
 /// The lane's work items that pass the filters; a Done lane also leaves out items finished before
-/// the Display menu's window.
+/// the Display menu's window. The indices are computed once per reload.
 fn shown<'a>(s: &'a State, lane: &Lane) -> Vec<&'a TaskItem> {
-    let cutoff = (lane.status == TaskStatus::Done && s.done_days > 0)
-        .then(|| glib::real_time() / 1000 - s.done_days * 24 * 60 * 60 * 1000);
-    s.tasks
-        .iter()
-        .filter(|t| t.lane_id == lane.id && s.filter.matches(t))
-        .filter(|t| cutoff.is_none_or(|cutoff| t.completed_at.is_none_or(|at| at >= cutoff)))
-        .collect()
+    s.visible
+        .get(&lane.id)
+        .map(|indices| indices.iter().filter_map(|&index| s.tasks.get(index)).collect())
+        .unwrap_or_default()
 }
 
 fn is_overdue(task: &TaskItem, today: &str) -> bool {
