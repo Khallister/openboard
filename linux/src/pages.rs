@@ -14,6 +14,7 @@ use crate::{A, Filter, State, View, dialogs};
 
 pub fn build(app: &A) {
     ui::clear(&app.page);
+    app.clear_page_selectables();
     let s = app.st.borrow();
     let page = ui::vbox(0);
     page.add_css_class("ob-page");
@@ -278,6 +279,7 @@ fn card(app: &A, s: &State, key: &str, task: &TaskItem, row: Option<&SwimlaneMov
         drag.set_icon(Some(&gtk::WidgetPaintable::new(drag.widget().as_ref())), 20, 20);
     });
     card.add_controller(drag);
+    app.register_page_selectable(&task.id, &card);
     card
 }
 
@@ -794,6 +796,14 @@ fn line(app: &A, s: &State, key: &str, task: &TaskItem, extra: Option<&gtk::Widg
     row
 }
 
+fn list_row(app: &A, s: &State, key: &str, task: &TaskItem) -> gtk::Box {
+    let row = line(app, s, key, task, None);
+    let (a, t, target) = (app.clone(), task.clone(), row.clone());
+    ui::on_right_click(&row, move |x, y| ui::context_menu(&target, x, y, task_items(&a, &t)));
+    app.register_page_selectable(&task.id, &row);
+    row
+}
+
 fn list(app: &A, s: &State, project: &Project) -> gtk::Widget {
     let body = ui::vbox(0);
     body.set_margin_start(18);
@@ -813,10 +823,7 @@ fn list(app: &A, s: &State, project: &Project) -> gtk::Widget {
         }));
         body.append(&head);
         for task in tasks {
-            let row = line(app, s, &project.key, task, None);
-            let (a, t, target) = (app.clone(), task.clone(), row.clone());
-            ui::on_right_click(&row, move |x, y| ui::context_menu(&target, x, y, task_items(&a, &t)));
-            body.append(&row);
+            body.append(&list_row(app, s, &project.key, task));
         }
     }
     scrolled(app, "list", &body)
