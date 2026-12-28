@@ -204,6 +204,21 @@ impl More {
     }
 }
 
+impl More {
+    fn has_more(&self) -> bool {
+        self.rendered.get() < self.total
+    }
+
+    fn can_load(&self) -> bool {
+        !self.busy.get() && self.has_more()
+    }
+}
+
+/// Loads the next batch when the adjustment's viewport is near the bottom.
+fn near_bottom(adjustment: &gtk::Adjustment) -> bool {
+    adjustment.upper() - (adjustment.value() + adjustment.page_size()) <= 240.0
+}
+
 fn make_more(
     app: &A,
     key: String,
@@ -450,8 +465,9 @@ fn column(app: &A, s: &State, key: &str, lane: &Lane) -> gtk::Box {
     column.add_css_class("ob-lane");
     column.set_size_request(304, -1);
     let visible = shown(s, lane);
+    let adjustment = app.adjustment(&format!("lane:{}", lane.id));
 
-    let cards = lane_cards(app, s, key, lane, &visible, &column, None);
+    let cards = lane_cards(app, s, key, lane, &visible, &column, None, Some(adjustment.clone()));
 
     // "New task" turns into a field in place; Return adds the item, leaving the field puts the row back.
     let at_top = Rc::new(Cell::new(false));
@@ -491,7 +507,7 @@ fn column(app: &A, s: &State, key: &str, lane: &Lane) -> gtk::Box {
     column.append(&head);
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
-        .vadjustment(&app.adjustment(&format!("lane:{}", lane.id)))
+        .vadjustment(&adjustment)
         .vexpand(true)
         .child(&cards)
         .build();
@@ -512,6 +528,7 @@ fn lane_header(app: &A, s: &State, lane: &Lane, count: usize, add: impl Fn() + '
     head
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lane_cards(
     app: &A,
     s: &State,
@@ -520,6 +537,7 @@ fn lane_cards(
     visible: &[&TaskItem],
     column: &gtk::Box,
     row: Option<SwimlaneMove>,
+    adjustment: Option<gtk::Adjustment>,
 ) -> gtk::Box {
     let cards = ui::vbox(8);
     let window_key = format!("board:{}", lane.id);
@@ -541,7 +559,22 @@ fn lane_cards(
         }
     };
     append(0, limit);
-    make_more(app, window_key, visible.len(), limit, &cards, "Show more cards", append);
+    let more = make_more(app, window_key, visible.len(), limit, &cards, "Show more cards", append);
+    if let Some(adjustment) = adjustment {
+        let load = more.has_more().then(|| {
+            let weak = Rc::downgrade(&more);
+            let adjustment = adjustment.clone();
+            Box::new(move || {
+                if near_bottom(&adjustment)
+                    && let Some(more) = weak.upgrade()
+                    && more.can_load()
+                {
+                    more.load_more();
+                }
+            }) as Box<dyn Fn()>
+        });
+        app.set_scroll_load(&format!("lane:{}", lane.id), &adjustment, load);
+    }
 
     // A card dropped on the lane lands before the first card whose middle is below the pointer.
     let drop = gtk::DropTarget::new(CardDrag::static_type(), gdk::DragAction::MOVE);
@@ -834,7 +867,7 @@ fn grouped_board(app: &A, s: &State, project: &Project) -> gtk::Widget {
             if visible.is_empty() {
                 cell.append(&ui::lbl("Empty", "dim small"));
             }
-            cell.append(&lane_cards(app, s, &project.key, lane, &visible, &cell, Some(row.clone())));
+            cell.append(&lane_cards(app, s, &project.key, lane, &visible, &cell, Some(row.clone()), None));
             cells.append(&cell);
         }
         cells.set_margin_top(6);

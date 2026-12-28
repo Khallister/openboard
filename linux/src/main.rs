@@ -145,6 +145,7 @@ pub struct App {
     sidebar_sel: RefCell<Vec<(String, gtk::Widget)>>,
     /// "Show more" states alive for the current page; cleared when the page is rebuilt.
     pub mores: RefCell<Vec<Rc<pages::More>>>,
+    scroll_handlers: RefCell<HashMap<String, Vec<(gtk::Adjustment, glib::SignalHandlerId)>>>,
     /// A project as the theme editor has it now, shown in place of the stored one until it closes.
     /// A project that isn't created yet has no id.
     pub preview: RefCell<Option<Project>>,
@@ -301,6 +302,22 @@ impl App {
 
     pub fn register_sidebar_selectable(&self, id: &str, widget: &impl IsA<gtk::Widget>) {
         self.sidebar_sel.borrow_mut().push((id.to_string(), widget.clone().upcast()));
+    }
+
+    /// Replaces the auto-load callback on `adjustment` (if any), dropping the previous connections.
+    pub fn set_scroll_load(&self, name: &str, adjustment: &gtk::Adjustment, load: Option<Box<dyn Fn()>>) {
+        let mut map = self.scroll_handlers.borrow_mut();
+        if let Some(old) = map.remove(name) {
+            for (adj, id) in old {
+                adj.disconnect(id);
+            }
+        }
+        let Some(load) = load else { return };
+        let load: Rc<dyn Fn()> = Rc::from(load);
+        let (a, b) = (load.clone(), load);
+        let id1 = adjustment.connect_value_changed(move |_| a());
+        let id2 = adjustment.connect_changed(move |_| b());
+        map.insert(name.to_string(), vec![(adjustment.clone(), id1), (adjustment.clone(), id2)]);
     }
 
     /// Selection changed without changing anything else: toggle the row/card classes and rebuild
@@ -727,6 +744,7 @@ fn build(application: &gtk::Application) {
         page_sel: RefCell::default(),
         sidebar_sel: RefCell::default(),
         mores: RefCell::default(),
+        scroll_handlers: RefCell::default(),
         preview: RefCell::default(),
         css,
         last_css: RefCell::default(),
