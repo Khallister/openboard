@@ -94,6 +94,8 @@ pub struct State {
     pub backlog_column: bool,
     pub swimlanes: usize,
     pub collapsed_rows: Vec<(String, SwimlaneMove)>,
+    /// How many items each list lane or board lane shows before "Show more".
+    pub revealed: HashMap<String, usize>,
     /// Task indices visible per lane, computed once in `reload`.
     pub visible: HashMap<String, Vec<usize>>,
     pub dense: bool,
@@ -141,6 +143,8 @@ pub struct App {
     /// Task id -> row/card widget in the page and sidebar, for updating selection in place.
     page_sel: RefCell<Vec<(String, gtk::Widget)>>,
     sidebar_sel: RefCell<Vec<(String, gtk::Widget)>>,
+    /// "Show more" states alive for the current page; cleared when the page is rebuilt.
+    pub mores: RefCell<Vec<Rc<pages::More>>>,
     /// A project as the theme editor has it now, shown in place of the stored one until it closes.
     /// A project that isn't created yet has no id.
     pub preview: RefCell<Option<Project>>,
@@ -722,6 +726,7 @@ fn build(application: &gtk::Application) {
         panel_key: RefCell::default(),
         page_sel: RefCell::default(),
         sidebar_sel: RefCell::default(),
+        mores: RefCell::default(),
         preview: RefCell::default(),
         css,
         last_css: RefCell::default(),
