@@ -1,7 +1,7 @@
 //! The page beside the sidebar: Home, and a project's Overview, Work items (Kanban or List),
 //! Modules, Labels, and archived items.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -16,6 +16,7 @@ use crate::{A, Filter, State, View, dialogs};
 pub fn build(app: &A) {
     ui::clear(&app.page);
     app.clear_page_selectables();
+    app.mores.borrow_mut().clear();
     let s = app.st.borrow();
     let page = ui::vbox(0);
     page.add_css_class("ob-page");
@@ -140,6 +141,107 @@ fn shown<'a>(s: &'a State, lane: &Lane) -> Vec<&'a TaskItem> {
         .get(&lane.id)
         .map(|indices| indices.iter().filter_map(|&index| s.tasks.get(index)).collect())
         .unwrap_or_default()
+}
+
+/// Items rendered at once per lane before a "Show more" button; Lots of eager cards make the page lag.
+const WINDOW_FIRST: usize = 40;
+const WINDOW_MORE: usize = 40;
+
+fn revealed_limit(s: &State, key: &str, total: usize) -> usize {
+    s.revealed.get(key).copied().unwrap_or(WINDOW_FIRST).max(WINDOW_FIRST).min(total)
+}
+
+fn reveal_more(app: &A, key: &str) {
+    let mut s = app.st.borrow_mut();
+    let entry = s.revealed.entry(key.to_string()).or_insert(WINDOW_FIRST);
+    *entry += WINDOW_MORE;
+}
+
+/// A lane's "Show more" button and the batch behind it: appends the next rows/cards in place,
+/// without rebuilding the page or resetting its scroll position.
+pub struct More {
+    app: A,
+    key: String,
+    total: usize,
+    rendered: Cell<usize>,
+    button: RefCell<Option<glib::WeakRef<gtk::Button>>>,
+    container: gtk::Box,
+    append: Box<dyn Fn(usize, usize)>,
+    busy: Cell<bool>,
+}
+
+impl More {
+    fn load_more(&self) -> bool {
+        if self.busy.replace(true) {
+            return false;
+        }
+        let from = self.rendered.get();
+        if from >= self.total {
+            self.busy.set(false);
+            return false;
+        }
+        reveal_more(&self.app, &self.key);
+        let to = (from + WINDOW_MORE).min(self.total);
+        (self.append)(from, to);
+        self.rendered.set(to);
+        let button = self.button.borrow().as_ref().and_then(|weak| weak.upgrade());
+        if let Some(button) = button {
+            if to < self.total {
+                button.unparent();
+                let rest = (self.total - to).min(WINDOW_MORE);
+                button.set_child(Some(&ui::lbl(&format!("Show {rest} more"), "small")));
+                self.container.append(&button);
+            } else {
+                // Removing the focused button on the last batch would move focus to the top card.
+                if let Some(next) = button.next_sibling() {
+                    next.grab_focus();
+                }
+                button.unparent();
+                self.button.replace(None);
+            }
+        }
+        self.busy.set(false);
+        true
+    }
+}
+
+fn make_more(
+    app: &A,
+    key: String,
+    total: usize,
+    limit: usize,
+    container: &gtk::Box,
+    tip: &str,
+    append: impl Fn(usize, usize) + 'static,
+) -> Rc<More> {
+    let more = Rc::new(More {
+        app: app.clone(),
+        key,
+        total,
+        rendered: Cell::new(limit),
+        button: RefCell::new(None),
+        container: container.clone(),
+        append: Box::new(append),
+        busy: Cell::new(false),
+    });
+    app.mores.borrow_mut().push(more.clone());
+    if total > limit {
+        let button = gtk::Button::new();
+        let rest = (total - limit).min(WINDOW_MORE);
+        button.set_child(Some(&ui::lbl(&format!("Show {rest} more"), "small")));
+        button.add_css_class("ob-pill");
+        button.set_tooltip_text(Some(tip));
+        button.set_valign(gtk::Align::Center);
+        let weak = Rc::downgrade(&more);
+        button.connect_clicked(move |_| {
+            if let Some(more) = weak.upgrade() {
+                more.load_more();
+            }
+        });
+        more.button.replace(Some(button.downgrade()));
+        container.append(&button);
+    }
+    more
 }
 
 fn is_overdue(task: &TaskItem, today: &str) -> bool {
@@ -425,17 +527,34 @@ fn lane_cards(
     row: Option<SwimlaneMove>,
 ) -> gtk::Box {
     let cards = ui::vbox(8);
-    let widgets: Vec<_> = visible.iter().map(|task| (task.id.clone(), card(app, s, key, task, row.as_ref()))).collect();
-    for (_, widget) in &widgets {
-        cards.append(widget);
-    }
+    let window_key = format!("board:{}", lane.id);
+    let limit = revealed_limit(s, &window_key, visible.len());
+    let widgets: Rc<RefCell<Vec<(String, gtk::Box)>>> = Rc::new(RefCell::new(Vec::new()));
+    let append = {
+        let (a, cards, pkey, lid, row, widgets) =
+            (app.clone(), cards.clone(), key.to_string(), lane.id.clone(), row.clone(), widgets.clone());
+        move |from: usize, to: usize| {
+            let s = a.st.borrow();
+            let Some(lane) = s.lanes.iter().find(|l| l.id == lid) else { return };
+            let visible: Vec<_> =
+                shown(&s, lane).into_iter().filter(|task| row.as_ref().is_none_or(|r| in_row(task, r))).collect();
+            for task in visible.iter().take(to.min(visible.len())).skip(from) {
+                let widget = card(&a, &s, &pkey, task, row.as_ref());
+                widgets.borrow_mut().push((task.id.clone(), widget.clone()));
+                cards.append(&widget);
+            }
+        }
+    };
+    append(0, limit);
+    make_more(app, window_key, visible.len(), limit, &cards, "Show more cards", append);
 
     // A card dropped on the lane lands before the first card whose middle is below the pointer.
     let drop = gtk::DropTarget::new(CardDrag::static_type(), gdk::DragAction::MOVE);
-    let (a, lane_id) = (app.clone(), lane.id.clone());
+    let (a, lane_id, widgets) = (app.clone(), lane.id.clone(), widgets.clone());
     drop.connect_drop(move |drop, value, _, y| {
         let Some(target) = drop.widget() else { return false };
         let Ok(CardDrag { id, source }) = value.get::<CardDrag>() else { return false };
+        let widgets = widgets.borrow();
         let others: Vec<&(String, gtk::Box)> = widgets.iter().filter(|(other, _)| *other != id).collect();
         let above = others
             .iter()
@@ -832,6 +951,7 @@ fn list(app: &A, s: &State, project: &Project) -> gtk::Widget {
     body.set_margin_end(18);
     for lane in &s.lanes {
         let tasks = shown(s, lane);
+        let section = ui::vbox(0);
         let head = ui::hbox(8);
         head.add_css_class("ob-sep");
         head.set_margin_top(14);
@@ -843,10 +963,23 @@ fn list(app: &A, s: &State, project: &Project) -> gtk::Widget {
         head.append(&ui::button(&ui::icon("plus"), "bare", tr!("New work item here"), move || {
             dialogs::new_task(&a, Some(lane_id.clone()))
         }));
-        body.append(&head);
-        for task in tasks {
-            body.append(&list_row(app, s, &project.key, task));
-        }
+        section.append(&head);
+        let window_key = format!("list:{}", lane.id);
+        let limit = revealed_limit(s, &window_key, tasks.len());
+        let append = {
+            let (a, section, pkey, lid) = (app.clone(), section.clone(), project.key.clone(), lane.id.clone());
+            move |from: usize, to: usize| {
+                let s = a.st.borrow();
+                let Some(lane) = s.lanes.iter().find(|l| l.id == lid) else { return };
+                let tasks = shown(&s, lane);
+                for task in tasks.iter().take(to.min(tasks.len())).skip(from) {
+                    section.append(&list_row(&a, &s, &pkey, task));
+                }
+            }
+        };
+        append(0, limit);
+        make_more(app, window_key, tasks.len(), limit, &section, "Show more work items", append);
+        body.append(&section);
     }
     scrolled(app, "list", &body)
 }
