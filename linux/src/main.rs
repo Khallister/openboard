@@ -94,6 +94,8 @@ pub struct State {
     pub backlog_column: bool,
     pub swimlanes: usize,
     pub collapsed_rows: Vec<(String, SwimlaneMove)>,
+    /// Task indices visible per lane, computed once in `reload`.
+    pub visible: HashMap<String, Vec<usize>>,
     pub dense: bool,
     /// Solid cards instead of the default glass ones, which let the theme show through, as on the Mac.
     pub solid: bool,
@@ -143,6 +145,28 @@ pub struct App {
     last_css: RefCell<String>,
     pending: Cell<bool>,
     system: Option<gio::Settings>,
+}
+
+/// Task indices per lane that pass the filters and the Done window, computed once per reload.
+fn visible_indices(s: &State) -> HashMap<String, Vec<usize>> {
+    let now = glib::real_time() / 1000;
+    let done_cutoff = (s.done_days > 0).then(|| now - s.done_days * 24 * 60 * 60 * 1000);
+    let statuses: HashMap<&str, TaskStatus> = s.lanes.iter().map(|l| (l.id.as_str(), l.status)).collect();
+    let mut visible: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, task) in s.tasks.iter().enumerate() {
+        let Some(status) = statuses.get(task.lane_id.as_str()) else { continue };
+        if !s.filter.matches(task) {
+            continue;
+        }
+        if *status == TaskStatus::Done
+            && let Some(cutoff) = done_cutoff
+            && task.completed_at.is_some_and(|at| at < cutoff)
+        {
+            continue;
+        }
+        visible.entry(task.lane_id.clone()).or_default().push(index);
+    }
+    visible
 }
 
 pub type A = Rc<App>;
@@ -253,6 +277,7 @@ impl App {
         {
             s.selected = None;
         }
+        s.visible = visible_indices(&s);
     }
 
     fn rebuild(self: &Rc<Self>) {
@@ -769,6 +794,24 @@ fn main() -> glib::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_indices_are_computed_once_per_lane_and_respect_the_filter() {
+        let store = ProjectStore::open(":memory:".into()).unwrap();
+        let project = store.create_project("Visible index".into()).unwrap();
+        let lanes = store.lanes(project.id.clone()).unwrap();
+        let todo = lanes.iter().find(|l| l.status == TaskStatus::Todo).unwrap().clone();
+        let mut bugs = store.create_task(todo.id.clone(), "Bug".into(), false).unwrap();
+        bugs.kind = TaskKind::Bug;
+        let bugs = store.update_task(bugs).unwrap();
+        store.create_task(todo.id.clone(), "Feature".into(), false).unwrap();
+        let mut state = State { lanes, tasks: store.tasks(project.id).unwrap(), ..Default::default() };
+        state.filter = Filter { kinds: vec![TaskKind::Bug], ..Filter::default() };
+        let visible = visible_indices(&state);
+        let indices = visible.get(&todo.id).unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(state.tasks[indices[0]].id, bugs.id);
+    }
 
     #[test]
     fn keyboard_moves_target_the_top_of_adjacent_lanes_and_stop_at_the_edges() {
