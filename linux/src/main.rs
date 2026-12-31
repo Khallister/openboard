@@ -926,6 +926,36 @@ mod tests {
     }
 
     #[test]
+    fn visible_indices_hide_done_tasks_older_than_the_done_window() {
+        let store = ProjectStore::open(":memory:".into()).unwrap();
+        let project = store.create_project("Done window".into()).unwrap();
+        let lanes = store.lanes(project.id.clone()).unwrap();
+        let todo = lanes.iter().find(|l| l.status == TaskStatus::Todo).unwrap().clone();
+        let done = lanes.iter().find(|l| l.status == TaskStatus::Done).unwrap().clone();
+        let mut old = store.create_task(todo.id.clone(), "Old".into(), false).unwrap();
+        old.lane_id = done.id.clone();
+        old.status = TaskStatus::Done;
+        old.completed_at = Some(0);
+        let mut recent = old.clone();
+        recent.id = "recent".into();
+        recent.title = "Recent".into();
+        recent.completed_at = Some(glib::real_time() / 1000);
+        let mut undated = old.clone();
+        undated.id = "undated".into();
+        undated.title = "Undated".into();
+        undated.completed_at = None;
+        let mut state = State { lanes, tasks: vec![old, recent, undated], ..Default::default() };
+        state.done_days = 30;
+        let visible = visible_indices(&state);
+        let mut titles: Vec<_> = visible[&done.id].iter().map(|&i| state.tasks[i].title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(titles, vec!["Recent", "Undated"]);
+        state.done_days = 0;
+        let visible = visible_indices(&state);
+        assert_eq!(visible[&done.id].len(), 3);
+    }
+
+    #[test]
     fn keyboard_moves_target_the_top_of_adjacent_lanes_and_stop_at_the_edges() {
         let store = ProjectStore::open(":memory:".into()).unwrap();
         let project = store.create_project("Keyboard moves".into()).unwrap();

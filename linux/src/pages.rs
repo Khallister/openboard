@@ -157,7 +157,19 @@ fn reveal_more(app: &A, key: &str) {
     *entry += WINDOW_MORE;
 }
 
-/// A lane's "Show more" button and the batch behind it: appends the next rows/cards in place,
+/// The next batch range, or None when everything is already rendered.
+fn next_batch(rendered: usize, total: usize) -> Option<(usize, usize)> {
+    (rendered < total).then(|| (rendered, (rendered + WINDOW_MORE).min(total)))
+}
+
+/// The Show more label for what is still hidden, or None when the button should go.
+fn more_label(shown: usize, total: usize) -> Option<String> {
+    (shown < total).then(|| format!("Show {} more", (total - shown).min(WINDOW_MORE)))
+}
+
+type AppendBatch = Box<dyn Fn(usize, usize, Option<&gtk::Button>)>;
+
+/// A lane's "Show more" button and the batch behind it: inserts the next rows/cards in place,
 /// without rebuilding the page or resetting its scroll position.
 pub struct More {
     app: A,
@@ -165,8 +177,7 @@ pub struct More {
     total: usize,
     rendered: Cell<usize>,
     button: RefCell<Option<glib::WeakRef<gtk::Button>>>,
-    container: gtk::Box,
-    append: Box<dyn Fn(usize, usize)>,
+    append: AppendBatch,
     busy: Cell<bool>,
 }
 
@@ -175,26 +186,24 @@ impl More {
         if self.busy.replace(true) {
             return false;
         }
-        let from = self.rendered.get();
-        if from >= self.total {
+        let Some((from, to)) = next_batch(self.rendered.get(), self.total) else {
             self.busy.set(false);
             return false;
-        }
+        };
         reveal_more(&self.app, &self.key);
-        let to = (from + WINDOW_MORE).min(self.total);
-        (self.append)(from, to);
-        self.rendered.set(to);
         let button = self.button.borrow().as_ref().and_then(|weak| weak.upgrade());
+        (self.append)(from, to, button.as_ref());
+        self.rendered.set(to);
         if let Some(button) = button {
-            if to < self.total {
-                button.unparent();
-                let rest = (self.total - to).min(WINDOW_MORE);
-                button.set_child(Some(&ui::lbl(&format!("Show {rest} more"), "small")));
-                self.container.append(&button);
+            if let Some(label) = more_label(to, self.total) {
+                button.set_child(Some(&ui::lbl(&label, "small")));
             } else {
-                // Removing the focused button on the last batch would move focus to the top card.
-                if let Some(next) = button.next_sibling() {
-                    next.grab_focus();
+                // Only hand focus to the last new row when the button itself had it; auto-load
+                // runs while the user may be typing in the panel.
+                if button.has_focus()
+                    && let Some(prev) = button.prev_sibling()
+                {
+                    prev.grab_focus();
                 }
                 button.unparent();
                 self.button.replace(None);
@@ -217,7 +226,11 @@ impl More {
 
 /// Loads the next batch when the adjustment's viewport is near the bottom.
 fn near_bottom(adjustment: &gtk::Adjustment) -> bool {
-    adjustment.upper() - (adjustment.value() + adjustment.page_size()) <= 240.0
+    near_bottom_values(adjustment.upper(), adjustment.value(), adjustment.page_size())
+}
+
+fn near_bottom_values(upper: f64, value: f64, page_size: f64) -> bool {
+    upper - (value + page_size) <= 240.0
 }
 
 fn make_more(
@@ -227,7 +240,7 @@ fn make_more(
     limit: usize,
     container: &gtk::Box,
     tip: &str,
-    append: impl Fn(usize, usize) + 'static,
+    append: impl Fn(usize, usize, Option<&gtk::Button>) + 'static,
 ) -> Rc<More> {
     let more = Rc::new(More {
         app: app.clone(),
@@ -235,15 +248,13 @@ fn make_more(
         total,
         rendered: Cell::new(limit),
         button: RefCell::new(None),
-        container: container.clone(),
         append: Box::new(append),
         busy: Cell::new(false),
     });
     app.mores.borrow_mut().push(more.clone());
-    if total > limit {
+    if let Some(label) = more_label(limit, total) {
         let button = gtk::Button::new();
-        let rest = (total - limit).min(WINDOW_MORE);
-        button.set_child(Some(&ui::lbl(&format!("Show {rest} more"), "small")));
+        button.set_child(Some(&ui::lbl(&label, "small")));
         button.add_css_class("ob-pill");
         button.set_tooltip_text(Some(tip));
         button.set_valign(gtk::Align::Center);
@@ -551,7 +562,7 @@ fn lane_cards(
     let append = {
         let (a, cards, pkey, lid, row, widgets) =
             (app.clone(), cards.clone(), key.to_string(), lane.id.clone(), row.clone(), widgets.clone());
-        move |from: usize, to: usize| {
+        move |from: usize, to: usize, before: Option<&gtk::Button>| {
             let s = a.st.borrow();
             let Some(lane) = s.lanes.iter().find(|l| l.id == lid) else { return };
             let visible: Vec<_> =
@@ -559,11 +570,16 @@ fn lane_cards(
             for task in visible.iter().take(to.min(visible.len())).skip(from) {
                 let widget = card(&a, &s, &pkey, task, row.as_ref());
                 widgets.borrow_mut().push((task.id.clone(), widget.clone()));
-                cards.append(&widget);
+                if let Some(button) = before {
+                    let prev = button.prev_sibling();
+                    cards.insert_child_after(&widget, prev.as_ref());
+                } else {
+                    cards.append(&widget);
+                }
             }
         }
     };
-    append(0, limit);
+    append(0, limit, None);
     let more = make_more(app, window_key, visible.len(), limit, &cards, "Show more cards", append);
     if let Some(adjustment) = adjustment {
         let load = more.has_more().then(|| {
@@ -825,6 +841,36 @@ fn dragging_between_labels_replaces_only_the_source_label() {
     );
 }
 
+#[test]
+fn revealed_limit_defaults_caps_and_expands() {
+    let mut state = State::default();
+    assert_eq!(revealed_limit(&state, "list:lane", 100), WINDOW_FIRST);
+    assert_eq!(revealed_limit(&state, "list:lane", 10), 10);
+    state.revealed.insert("list:lane".into(), 20);
+    assert_eq!(revealed_limit(&state, "list:lane", 100), WINDOW_FIRST);
+    state.revealed.insert("list:lane".into(), 80);
+    assert_eq!(revealed_limit(&state, "list:lane", 100), 80);
+    assert_eq!(revealed_limit(&state, "list:lane", 60), 60);
+}
+
+#[test]
+fn next_batch_and_label_reach_the_end() {
+    assert_eq!(next_batch(40, 100), Some((40, 80)));
+    assert_eq!(next_batch(80, 100), Some((80, 100)));
+    assert_eq!(next_batch(100, 100), None);
+    assert_eq!(more_label(0, 100).as_deref(), Some("Show 40 more"));
+    assert_eq!(more_label(40, 100).as_deref(), Some("Show 40 more"));
+    assert_eq!(more_label(80, 100).as_deref(), Some("Show 20 more"));
+    assert_eq!(more_label(100, 100), None);
+}
+
+#[test]
+fn near_bottom_uses_the_remaining_scroll_distance() {
+    assert!(near_bottom_values(1000.0, 700.0, 300.0));
+    assert!(near_bottom_values(1000.0, 460.0, 300.0));
+    assert!(!near_bottom_values(1000.0, 459.0, 300.0));
+}
+
 fn swimlanes(s: &State) -> Vec<(String, SwimlaneMove)> {
     use SwimlaneMove::*;
     match s.swimlanes {
@@ -1001,16 +1047,22 @@ fn list(app: &A, s: &State, project: &Project) -> gtk::Widget {
         let limit = revealed_limit(s, &window_key, tasks.len());
         let append = {
             let (a, section, pkey, lid) = (app.clone(), section.clone(), project.key.clone(), lane.id.clone());
-            move |from: usize, to: usize| {
+            move |from: usize, to: usize, before: Option<&gtk::Button>| {
                 let s = a.st.borrow();
                 let Some(lane) = s.lanes.iter().find(|l| l.id == lid) else { return };
                 let tasks = shown(&s, lane);
                 for task in tasks.iter().take(to.min(tasks.len())).skip(from) {
-                    section.append(&list_row(&a, &s, &pkey, task));
+                    let row = list_row(&a, &s, &pkey, task);
+                    if let Some(button) = before {
+                        let prev = button.prev_sibling();
+                        section.insert_child_after(&row, prev.as_ref());
+                    } else {
+                        section.append(&row);
+                    }
                 }
             }
         };
-        append(0, limit);
+        append(0, limit, None);
         make_more(app, window_key, tasks.len(), limit, &section, "Show more work items", append);
         body.append(&section);
     }
