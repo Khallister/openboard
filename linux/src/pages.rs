@@ -164,7 +164,10 @@ fn next_batch(rendered: usize, total: usize) -> Option<(usize, usize)> {
 
 /// The Show more label for what is still hidden, or None when the button should go.
 fn more_label(shown: usize, total: usize) -> Option<String> {
-    (shown < total).then(|| format!("Show {} more", (total - shown).min(WINDOW_MORE)))
+    (shown < total).then(|| {
+        let rest = (total - shown).min(WINDOW_MORE);
+        plural!(rest, "Show {0} more", "Show {0} more")
+    })
 }
 
 type AppendBatch = Box<dyn Fn(usize, usize, Option<&gtk::Button>)>;
@@ -580,7 +583,7 @@ fn lane_cards(
         }
     };
     append(0, limit, None);
-    let more = make_more(app, window_key, visible.len(), limit, &cards, "Show more cards", append);
+    let more = make_more(app, window_key, visible.len(), limit, &cards, tr!("Show more cards"), append);
     if let Some(adjustment) = adjustment {
         let load = more.has_more().then(|| {
             let weak = Rc::downgrade(&more);
@@ -1063,7 +1066,7 @@ fn list(app: &A, s: &State, project: &Project) -> gtk::Widget {
             }
         };
         append(0, limit, None);
-        make_more(app, window_key, tasks.len(), limit, &section, "Show more work items", append);
+        make_more(app, window_key, tasks.len(), limit, &section, tr!("Show more work items"), append);
         body.append(&section);
     }
     scrolled(app, "list", &body)
