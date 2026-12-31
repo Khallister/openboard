@@ -166,8 +166,56 @@ fn next_batch(rendered: usize, total: usize) -> Option<(usize, usize)> {
 fn more_label(shown: usize, total: usize) -> Option<String> {
     (shown < total).then(|| {
         let rest = (total - shown).min(WINDOW_MORE);
-        plural!(rest, "Show {0} more", "Show {0} more")
+        plural!(rest, "Show {0} more item", "Show {0} more items")
     })
+}
+
+fn reveal_key(prefix: &str, lane_id: &str, row: Option<&SwimlaneMove>) -> String {
+    match row {
+        Some(row) => format!("{prefix}:{lane_id}:{row:?}"),
+        None => format!("{prefix}:{lane_id}"),
+    }
+}
+
+fn visible_position(s: &State, task: &TaskItem, row: Option<&SwimlaneMove>) -> Option<usize> {
+    s.visible
+        .get(&task.lane_id)?
+        .iter()
+        .filter_map(|&index| s.tasks.get(index))
+        .filter(|other| row.is_none_or(|row| in_row(other, row)))
+        .position(|other| other.id == task.id)
+        .map(|at| at + 1)
+}
+
+/// Expands the lane's rendered batch far enough to include the selected work item; true when a
+/// limit changed and the page needs rebuilding.
+pub fn reveal_selected(s: &mut State) -> bool {
+    if s.view != View::Items {
+        return false;
+    }
+    let Some(id) = s.selected.clone() else { return false };
+    let Some(task) = s.tasks.iter().find(|task| task.id == id).cloned() else { return false };
+    let keys: Vec<(String, usize)> = if s.list {
+        visible_position(s, &task, None).map(|n| (reveal_key("list", &task.lane_id, None), n)).into_iter().collect()
+    } else if s.swimlanes == 0 {
+        visible_position(s, &task, None).map(|n| (reveal_key("board", &task.lane_id, None), n)).into_iter().collect()
+    } else {
+        swimlanes(s)
+            .into_iter()
+            .filter_map(|(_, row)| {
+                visible_position(s, &task, Some(&row)).map(|n| (reveal_key("board", &task.lane_id, Some(&row)), n))
+            })
+            .collect()
+    };
+    let mut expanded = false;
+    for (key, required) in keys {
+        let current = s.revealed.get(&key).copied().unwrap_or(WINDOW_FIRST);
+        if required > current {
+            s.revealed.insert(key, required);
+            expanded = true;
+        }
+    }
+    expanded
 }
 
 type AppendBatch = Box<dyn Fn(usize, usize, Option<&gtk::Button>)>;
@@ -547,6 +595,18 @@ fn lane_header(app: &A, s: &State, lane: &Lane, count: usize, add: impl Fn() + '
     head
 }
 
+fn drop_index(whole: &[&str], others: &[&str], visible: &[&str], rendered: &[&str], id: &str, above: usize) -> usize {
+    if let Some(next) = others.get(above) {
+        return whole.iter().position(|other| *other == *next).unwrap_or(whole.len());
+    }
+    // Dropping below the rendered cards must land before the first visible card not rendered yet.
+    visible
+        .iter()
+        .filter(|task| **task != id && !rendered.contains(task))
+        .find_map(|task| whole.iter().position(|other| other == task))
+        .unwrap_or(whole.len())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lane_cards(
     app: &A,
@@ -559,7 +619,7 @@ fn lane_cards(
     adjustment: Option<gtk::Adjustment>,
 ) -> gtk::Box {
     let cards = ui::vbox(8);
-    let window_key = format!("board:{}", lane.id);
+    let window_key = reveal_key("board", &lane.id, row.as_ref());
     let limit = revealed_limit(s, &window_key, visible.len());
     let widgets: Rc<RefCell<Vec<(String, gtk::Box)>>> = Rc::new(RefCell::new(Vec::new()));
     let append = {
@@ -602,7 +662,7 @@ fn lane_cards(
 
     // A card dropped on the lane lands before the first card whose middle is below the pointer.
     let drop = gtk::DropTarget::new(CardDrag::static_type(), gdk::DragAction::MOVE);
-    let (a, lane_id, widgets) = (app.clone(), lane.id.clone(), widgets.clone());
+    let (a, lane_id, widgets, drop_row) = (app.clone(), lane.id.clone(), widgets.clone(), row.clone());
     drop.connect_drop(move |drop, value, _, y| {
         let Some(target) = drop.widget() else { return false };
         let Ok(CardDrag { id, source }) = value.get::<CardDrag>() else { return false };
@@ -617,12 +677,23 @@ fn lane_cards(
         // With a filter on, the cards shown are only some of the lane: count in the whole lane.
         let index = {
             let s = a.st.borrow();
-            let whole: Vec<&String> =
-                s.tasks.iter().filter(|t| t.lane_id == lane_id && t.id != id).map(|t| &t.id).collect();
-            match others.get(above) {
-                Some((next, _)) => whole.iter().position(|other| *other == next).unwrap_or(whole.len()),
-                None => whole.len(),
-            }
+            let whole: Vec<&str> =
+                s.tasks.iter().filter(|t| t.lane_id == lane_id && t.id != id).map(|t| t.id.as_str()).collect();
+            let visible: Vec<&str> = s
+                .visible
+                .get(&lane_id)
+                .map(|indices| {
+                    indices
+                        .iter()
+                        .filter_map(|&index| s.tasks.get(index))
+                        .filter(|task| drop_row.as_ref().is_none_or(|row| in_row(task, row)))
+                        .map(|task| task.id.as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let rendered: Vec<&str> = widgets.iter().map(|(id, _)| id.as_str()).collect();
+            let others: Vec<&str> = others.iter().map(|(id, _)| id.as_str()).collect();
+            drop_index(&whole, &others, &visible, &rendered, &id, above)
         };
         let change = row_change(source, row.clone());
         a.act(a.store.move_task_to_swimlane(id, lane_id.clone(), index as u32, change)).is_some()
@@ -861,10 +932,36 @@ fn next_batch_and_label_reach_the_end() {
     assert_eq!(next_batch(40, 100), Some((40, 80)));
     assert_eq!(next_batch(80, 100), Some((80, 100)));
     assert_eq!(next_batch(100, 100), None);
-    assert_eq!(more_label(0, 100).as_deref(), Some("Show 40 more"));
-    assert_eq!(more_label(40, 100).as_deref(), Some("Show 40 more"));
-    assert_eq!(more_label(80, 100).as_deref(), Some("Show 20 more"));
+    assert_eq!(more_label(0, 100).as_deref(), Some("Show 40 more items"));
+    assert_eq!(more_label(40, 100).as_deref(), Some("Show 40 more items"));
+    assert_eq!(more_label(80, 100).as_deref(), Some("Show 20 more items"));
+    assert_eq!(more_label(99, 100).as_deref(), Some("Show 1 more item"));
     assert_eq!(more_label(100, 100), None);
+}
+
+#[test]
+fn grouped_board_cells_have_their_own_reveal_keys() {
+    let high = SwimlaneMove::Priority { priority: Priority::High };
+    let low = SwimlaneMove::Priority { priority: Priority::Low };
+    assert_eq!(reveal_key("board", "lane", None), "board:lane");
+    assert_ne!(reveal_key("board", "lane", Some(&high)), reveal_key("board", "lane", Some(&low)));
+}
+
+#[test]
+fn dropping_below_the_rendered_cards_lands_before_hidden_ones() {
+    let all: Vec<String> = (0..100).map(|i| format!("t{i}")).collect();
+    let visible: Vec<&str> = all.iter().map(String::as_str).collect();
+    let rendered = &visible[..40];
+    // Dragged from another lane: the drop after the last rendered card is index 40.
+    assert_eq!(drop_index(&visible, rendered, &visible, rendered, "other", 40), 40);
+    // Dragged from the rendered batch: "t10" is gone, so the same drop is index 39.
+    let whole: Vec<&str> = visible.iter().copied().filter(|id| *id != "t10").collect();
+    let others: Vec<&str> = rendered.iter().copied().filter(|id| *id != "t10").collect();
+    assert_eq!(drop_index(&whole, &others, &visible, rendered, "t10", 39), 39);
+    // Dropped before a rendered card still maps by id; all rendered falls to the lane's end.
+    assert_eq!(drop_index(&whole, &others, &visible, rendered, "t10", 0), 0);
+    let short = ["a", "b", "c"];
+    assert_eq!(drop_index(&short, &short[..2], &short, &short, "other", 2), 3);
 }
 
 #[test]
@@ -1016,6 +1113,7 @@ fn line(app: &A, s: &State, key: &str, task: &TaskItem, extra: Option<&gtk::Widg
     }
     let (a, t) = (app.clone(), task.clone());
     ui::on_click(&row, move || a.open_task(&t));
+    app.register_page_selectable(&task.id, &row);
     row
 }
 
@@ -1023,7 +1121,6 @@ fn list_row(app: &A, s: &State, key: &str, task: &TaskItem) -> gtk::Box {
     let row = line(app, s, key, task, None);
     let (a, t, target) = (app.clone(), task.clone(), row.clone());
     ui::on_right_click(&row, move |x, y| ui::context_menu(&target, x, y, task_items(&a, &t)));
-    app.register_page_selectable(&task.id, &row);
     row
 }
 

@@ -297,6 +297,7 @@ impl App {
             s.selected = None;
         }
         s.visible = visible_indices(&s);
+        pages::reveal_selected(&mut s);
     }
 
     pub fn clear_page_selectables(&self) {
@@ -335,6 +336,17 @@ impl App {
     /// only the panel, instead of reloading the project and rebuilding the whole page.
     fn refresh_selection(self: &Rc<Self>, old: Option<String>, new: Option<String>) {
         if self.st.borrow().compact {
+            self.refresh();
+            return;
+        }
+        let (on_items, expanded) = {
+            let mut s = self.st.borrow_mut();
+            let expanded = pages::reveal_selected(&mut s);
+            (s.view == View::Items, expanded)
+        };
+        let missing =
+            on_items && new.as_ref().is_some_and(|id| !self.page_sel.borrow().iter().any(|(other, _)| other == id));
+        if expanded || missing {
             self.refresh();
             return;
         }
@@ -953,6 +965,42 @@ mod tests {
         state.done_days = 0;
         let visible = visible_indices(&state);
         assert_eq!(visible[&done.id].len(), 3);
+    }
+
+    #[test]
+    fn reveal_selected_expands_the_batch_to_show_the_selected_task() {
+        let store = ProjectStore::open(":memory:".into()).unwrap();
+        let project = store.create_project("Reveal selected".into()).unwrap();
+        let lanes = store.lanes(project.id.clone()).unwrap();
+        let todo = lanes.iter().find(|l| l.status == TaskStatus::Todo).unwrap().clone();
+        let mut ids = Vec::new();
+        for i in 0..60 {
+            ids.push(store.create_task(todo.id.clone(), format!("Task {i}"), false).unwrap().id);
+        }
+        let tasks = store.tasks(project.id.clone()).unwrap();
+        let mut state = State { lanes, tasks, list: true, ..Default::default() };
+        state.visible = visible_indices(&state);
+        state.selected = Some(ids[55].clone());
+        assert!(pages::reveal_selected(&mut state));
+        assert_eq!(state.revealed.get(&format!("list:{}", todo.id)), Some(&56));
+
+        state.list = false;
+        state.revealed.clear();
+        state.selected = Some(ids[45].clone());
+        assert!(pages::reveal_selected(&mut state));
+        assert_eq!(state.revealed.get(&format!("board:{}", todo.id)), Some(&46));
+
+        state.swimlanes = 2;
+        state.revealed.clear();
+        assert!(pages::reveal_selected(&mut state));
+        assert_eq!(state.revealed.len(), 1);
+        assert!(
+            state.revealed.iter().all(|(key, limit)| key.starts_with(&format!("board:{}:", todo.id)) && *limit == 46)
+        );
+
+        state.revealed.clear();
+        state.selected = Some(ids[0].clone());
+        assert!(!pages::reveal_selected(&mut state));
     }
 
     #[test]
